@@ -1,0 +1,1933 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- =========================================================
+-- AVATAR LOCK (Keeps 3D avatar still while game controls work)
+-- =========================================================
+local AVATAR_LOCK_BIND = "GameHubLock3DAvatar"
+local avatarLocked = false
+local lockedCFrame = nil
+local savedWalkSpeed = nil
+local savedJumpPower = nil
+
+local function getHumanoidAndRoot()
+	local char = player.Character
+	if not char then return nil, nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	return hum, root
+end
+
+local function setAvatarLocked(locked)
+	if locked == avatarLocked then return end
+	avatarLocked = locked
+
+	if locked then
+		local hum, root = getHumanoidAndRoot()
+		if hum then
+			savedWalkSpeed = hum.WalkSpeed
+			savedJumpPower = hum.JumpPower
+			hum.WalkSpeed = 0
+			hum.UseJumpPower = true
+			hum.JumpPower = 0
+		end
+		if root then
+			lockedCFrame = root.CFrame
+		end
+
+		RunService:BindToRenderStep(AVATAR_LOCK_BIND, Enum.RenderPriority.Character.Value + 5, function()
+			if not avatarLocked then return end
+			local h, r = getHumanoidAndRoot()
+			if h then
+				if h.WalkSpeed ~= 0 then h.WalkSpeed = 0 end
+				if h.JumpPower ~= 0 then
+					h.UseJumpPower = true
+					h.JumpPower = 0
+				end
+			end
+			if r and lockedCFrame then
+				r.AssemblyLinearVelocity = Vector3.zero
+				r.AssemblyAngularVelocity = Vector3.zero
+				r.CFrame = lockedCFrame
+			end
+		end)
+	else
+		pcall(function()
+			RunService:UnbindFromRenderStep(AVATAR_LOCK_BIND)
+		end)
+
+		local hum = select(1, getHumanoidAndRoot())
+		if hum then
+			if savedWalkSpeed ~= nil then
+				hum.WalkSpeed = savedWalkSpeed
+			end
+			if savedJumpPower ~= nil then
+				hum.UseJumpPower = true
+				hum.JumpPower = savedJumpPower
+			end
+		end
+		lockedCFrame = nil
+		savedWalkSpeed = nil
+		savedJumpPower = nil
+	end
+end
+
+player.CharacterAdded:Connect(function(char)
+	if avatarLocked then
+		local hum = char:WaitForChild("Humanoid", 5)
+		local root = char:WaitForChild("HumanoidRootPart", 5)
+		if hum then
+			savedWalkSpeed = hum.WalkSpeed
+			savedJumpPower = hum.JumpPower
+			hum.WalkSpeed = 0
+			hum.UseJumpPower = true
+			hum.JumpPower = 0
+		end
+		if root then
+			lockedCFrame = root.CFrame
+		end
+	end
+end)
+
+-- =========================================================
+-- SFX ENGINE
+-- =========================================================
+local sfxFolder = Instance.new("Folder")
+sfxFolder.Name = "MiniGameSfx"
+sfxFolder.Parent = SoundService
+
+local function playTone(freqStart, freqEnd, duration, volume)
+	local sound = Instance.new("Sound")
+	sound.Volume = volume or 0.35
+	sound.PlaybackSpeed = math.clamp((freqStart or 440) / 440, 0.25, 4)
+	sound.SoundId = "rbxassetid://9119713951"
+	sound.Parent = sfxFolder
+
+	local pitch = Instance.new("PitchShiftSoundEffect")
+	pitch.Octave = math.clamp((freqStart or 440) / 440, 0.5, 2)
+	pitch.Parent = sound
+
+	sound:Play()
+
+	if freqEnd and freqEnd ~= freqStart and duration and duration > 0 then
+		local elapsed = 0
+		local conn
+		conn = RunService.RenderStepped:Connect(function(dt)
+			elapsed += dt
+			local alpha = math.clamp(elapsed / duration, 0, 1)
+			local currentFreq = freqStart + (freqEnd - freqStart) * alpha
+			pitch.Octave = math.clamp(currentFreq / 440, 0.5, 2)
+			if alpha >= 1 then
+				conn:Disconnect()
+			end
+		end)
+	end
+
+	task.delay((duration or 0.25) + 0.15, function()
+		if sound then
+			sound:Destroy()
+		end
+	end)
+end
+
+local function sfxFlap() playTone(320, 620, 0.11, 0.3) end
+local function sfxJump() playTone(310, 780, 0.14, 0.36) end
+local function sfxCrouch() playTone(260, 130, 0.09, 0.25) end
+local function sfxCoin() playTone(987, 1318, 0.14, 0.4) end
+local function sfxBlockBump() playTone(185, 320, 0.09, 0.32) end
+local function sfxScore() playTone(587, 880, 0.14, 0.35) end
+local function sfxWin() playTone(523, 1046, 0.28, 0.42) end
+local function sfxHit() playTone(210, 65, 0.25, 0.48) end
+
+-- =========================================================
+-- CLEAN DRAG HELPER (Prevents release after drag from firing click)
+-- =========================================================
+local function makeDraggable(handleGui, targetGui, onClickCallback)
+	local dragging = false
+	local movedEnough = false
+	local dragStartPos = nil
+	local targetStartPos = nil
+
+	handleGui.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			movedEnough = false
+			dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+			targetStartPos = targetGui.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local curPos = Vector2.new(input.Position.X, input.Position.Y)
+			local delta = curPos - dragStartPos
+			if delta.Magnitude > 6 then
+				movedEnough = true
+			end
+			if movedEnough then
+				targetGui.Position = UDim2.fromOffset(
+					targetStartPos.X.Offset + delta.X,
+					targetStartPos.Y.Offset + delta.Y
+				)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+			if not movedEnough and onClickCallback then
+				onClickCallback()
+			end
+		end
+	end)
+end
+
+-- =========================================================
+-- REUSABLE "START GAME?" PROMPT HELPER
+-- =========================================================
+local function createStartGamePrompt(parentGui, zBase, onStartClick)
+	local promptBox = Instance.new("Frame")
+	promptBox.Name = "StartGamePrompt"
+	promptBox.Size = UDim2.new(0.82, 0, 0, 126)
+	promptBox.Position = UDim2.new(0.09, 0, 0.32, 0)
+	promptBox.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
+	promptBox.BackgroundTransparency = 0.06
+	promptBox.BorderSizePixel = 0
+	promptBox.ZIndex = zBase
+	promptBox.Visible = true
+	promptBox.Parent = parentGui
+	Instance.new("UICorner", promptBox).CornerRadius = UDim.new(0, 12)
+
+	local promptStroke = Instance.new("UIStroke")
+	promptStroke.Color = Color3.fromRGB(70, 155, 255)
+	promptStroke.Thickness = 1.5
+	promptStroke.Parent = promptBox
+
+	local promptLabel = Instance.new("TextLabel")
+	promptLabel.Size = UDim2.new(1, -16, 0, 52)
+	promptLabel.Position = UDim2.fromOffset(8, 10)
+	promptLabel.BackgroundTransparency = 1
+	promptLabel.Text = "Start Game?"
+	promptLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	promptLabel.TextWrapped = true
+	promptLabel.Font = Enum.Font.GothamBlack
+	promptLabel.TextSize = 18
+	promptLabel.ZIndex = zBase + 1
+	promptLabel.Parent = promptBox
+
+	local startBtn = Instance.new("TextButton")
+	startBtn.Name = "BlueStartButton"
+	startBtn.Size = UDim2.fromOffset(136, 36)
+	startBtn.Position = UDim2.new(0.5, -68, 0, 74)
+	startBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 245)
+	startBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	startBtn.Text = "Start"
+	startBtn.Font = Enum.Font.GothamBold
+	startBtn.TextSize = 14
+	startBtn.ZIndex = zBase + 1
+	startBtn.Parent = promptBox
+	Instance.new("UICorner", startBtn).CornerRadius = UDim.new(0, 8)
+
+	startBtn.MouseButton1Click:Connect(function()
+		promptBox.Visible = false
+		if onStartClick then
+			onStartClick()
+		end
+	end)
+
+	return promptBox, startBtn
+end
+
+-- =========================================================
+-- MAIN HUB GUI
+-- =========================================================
+local hubGui = Instance.new("ScreenGui")
+hubGui.Name = "MiniGameHubGui"
+hubGui.ResetOnSpawn = false
+hubGui.IgnoreGuiInset = true
+hubGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+hubGui.Parent = playerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.fromOffset(370, 250)
+mainFrame.Position = UDim2.fromOffset(60, 220)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 29)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Visible = false
+mainFrame.Parent = hubGui
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 12)
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(55, 62, 82)
+mainStroke.Thickness = 1.5
+mainStroke.Parent = mainFrame
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 38)
+topBar.BackgroundColor3 = Color3.fromRGB(30, 34, 45)
+topBar.BorderSizePixel = 0
+topBar.ZIndex = 2
+topBar.Parent = mainFrame
+Instance.new("UICorner", topBar).CornerRadius = UDim.new(0, 12)
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -50, 1, 0)
+titleLabel.Position = UDim2.fromOffset(14, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Game Hub"
+titleLabel.TextColor3 = Color3.fromRGB(242, 245, 255)
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 14
+titleLabel.ZIndex = 3
+titleLabel.Parent = topBar
+
+local mainCloseBtn = Instance.new("TextButton")
+mainCloseBtn.Name = "CloseButton"
+mainCloseBtn.Size = UDim2.fromOffset(26, 26)
+mainCloseBtn.Position = UDim2.new(1, -32, 0.5, -13)
+mainCloseBtn.BackgroundColor3 = Color3.fromRGB(220, 58, 58)
+mainCloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+mainCloseBtn.Text = "X"
+mainCloseBtn.Font = Enum.Font.GothamBold
+mainCloseBtn.TextSize = 14
+mainCloseBtn.ZIndex = 4
+mainCloseBtn.Parent = topBar
+Instance.new("UICorner", mainCloseBtn).CornerRadius = UDim.new(0, 6)
+
+local reopenSquare = Instance.new("TextButton")
+reopenSquare.Name = "ReopenSquare"
+reopenSquare.Size = UDim2.fromOffset(44, 44)
+reopenSquare.Position = UDim2.fromOffset(60, 220)
+reopenSquare.BackgroundColor3 = Color3.fromRGB(220, 58, 58)
+reopenSquare.TextColor3 = Color3.fromRGB(255, 255, 255)
+reopenSquare.Text = ""
+reopenSquare.AutoButtonColor = false
+reopenSquare.BorderSizePixel = 0
+reopenSquare.Active = true
+reopenSquare.Visible = false
+reopenSquare.ZIndex = 10
+reopenSquare.Parent = hubGui
+Instance.new("UICorner", reopenSquare).CornerRadius = UDim.new(0, 8)
+
+local reopenStroke = Instance.new("UIStroke")
+reopenStroke.Color = Color3.fromRGB(255, 140, 140)
+reopenStroke.Thickness = 1.5
+reopenStroke.Parent = reopenSquare
+
+local gameList = Instance.new("ScrollingFrame")
+gameList.Size = UDim2.new(1, -24, 1, -54)
+gameList.Position = UDim2.fromOffset(12, 46)
+gameList.BackgroundColor3 = Color3.fromRGB(14, 16, 22)
+gameList.BorderSizePixel = 0
+gameList.ScrollBarThickness = 5
+gameList.CanvasSize = UDim2.fromOffset(0, 0)
+gameList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+gameList.ZIndex = 2
+gameList.Parent = mainFrame
+Instance.new("UICorner", gameList).CornerRadius = UDim.new(0, 8)
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 8)
+listLayout.Parent = gameList
+
+local listPad = Instance.new("UIPadding")
+listPad.PaddingTop = UDim.new(0, 10)
+listPad.PaddingBottom = UDim.new(0, 10)
+listPad.PaddingLeft = UDim.new(0, 10)
+listPad.PaddingRight = UDim.new(0, 10)
+listPad.Parent = gameList
+
+local isHubOpen = true
+local function setHubOpen(open)
+	isHubOpen = open
+	if isHubOpen then
+		mainFrame.Position = reopenSquare.Position
+		mainFrame.Visible = true
+		reopenSquare.Visible = false
+	else
+		reopenSquare.Position = mainFrame.Position
+		mainFrame.Visible = false
+		reopenSquare.Visible = true
+	end
+end
+
+local function toggleHub()
+	setHubOpen(not isHubOpen)
+end
+
+mainCloseBtn.MouseButton1Click:Connect(function() setHubOpen(false) end)
+makeDraggable(topBar, mainFrame, nil)
+makeDraggable(reopenSquare, reopenSquare, function()
+	setHubOpen(true)
+end)
+
+-- =========================================================
+-- GAME 1: FLAPPY BIRD
+-- =========================================================
+local flappyGui = nil
+local flappyLoopConn = nil
+local flappySpaceConn = nil
+local flappyBestScore = 0
+
+local function stopFlappy()
+	if flappyLoopConn then
+		flappyLoopConn:Disconnect()
+		flappyLoopConn = nil
+	end
+	if flappySpaceConn then
+		flappySpaceConn:Disconnect()
+		flappySpaceConn = nil
+	end
+	setAvatarLocked(false)
+end
+
+local function openSeparateFlappyScreen()
+	if flappyGui then return end
+	stopFlappy()
+	setAvatarLocked(true)
+
+	local screen = Instance.new("ScreenGui")
+	screen.Name = "FlappyBirdSeparateGui"
+	screen.ResetOnSpawn = false
+	screen.IgnoreGuiInset = true
+	screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screen.Parent = playerGui
+	flappyGui = screen
+
+	local panel = Instance.new("Frame")
+	panel.Size = UDim2.fromOffset(370, 440)
+	panel.AnchorPoint = Vector2.new(0.5, 0.5)
+	panel.Position = UDim2.fromScale(0.5, 0.5)
+	panel.BackgroundColor3 = Color3.fromRGB(78, 178, 238)
+	panel.BorderSizePixel = 0
+	panel.ClipsDescendants = true
+	panel.Parent = screen
+	Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 14)
+
+	local panelStroke = Instance.new("UIStroke")
+	panelStroke.Color = Color3.fromRGB(255, 255, 255)
+	panelStroke.Transparency = 0.65
+	panelStroke.Thickness = 2
+	panelStroke.Parent = panel
+
+	local skyGrad = Instance.new("UIGradient")
+	skyGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(45, 130, 215)),
+		ColorSequenceKeypoint.new(0.65, Color3.fromRGB(115, 205, 245)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(190, 238, 250)),
+	})
+	skyGrad.Rotation = 90
+	skyGrad.Parent = panel
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 42)
+	header.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+	header.BorderSizePixel = 0
+	header.ZIndex = 10
+	header.Parent = panel
+
+	local headerTitle = Instance.new("TextLabel")
+	headerTitle.Size = UDim2.fromOffset(140, 42)
+	headerTitle.Position = UDim2.fromOffset(12, 0)
+	headerTitle.BackgroundTransparency = 1
+	headerTitle.Text = "FLAPPY TURBO"
+	headerTitle.TextColor3 = Color3.fromRGB(255, 230, 90)
+	headerTitle.TextXAlignment = Enum.TextXAlignment.Left
+	headerTitle.Font = Enum.Font.GothamBlack
+	headerTitle.TextSize = 14
+	headerTitle.ZIndex = 11
+	headerTitle.Parent = header
+
+	local scoreBadge = Instance.new("TextLabel")
+	scoreBadge.Size = UDim2.fromOffset(180, 42)
+	scoreBadge.Position = UDim2.new(1, -222, 0, 0)
+	scoreBadge.BackgroundTransparency = 1
+	scoreBadge.Text = "0  |  BEST 0"
+	scoreBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+	scoreBadge.TextXAlignment = Enum.TextXAlignment.Right
+	scoreBadge.Font = Enum.Font.GothamBold
+	scoreBadge.TextSize = 13
+	scoreBadge.ZIndex = 11
+	scoreBadge.Parent = header
+
+	local permCloseBtn = Instance.new("TextButton")
+	permCloseBtn.Size = UDim2.fromOffset(28, 28)
+	permCloseBtn.Position = UDim2.new(1, -34, 0.5, -14)
+	permCloseBtn.BackgroundColor3 = Color3.fromRGB(220, 58, 58)
+	permCloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	permCloseBtn.Text = "X"
+	permCloseBtn.Font = Enum.Font.GothamBold
+	permCloseBtn.TextSize = 14
+	permCloseBtn.ZIndex = 11
+	permCloseBtn.Parent = header
+	Instance.new("UICorner", permCloseBtn).CornerRadius = UDim.new(0, 6)
+
+	local playArea = Instance.new("TextButton")
+	playArea.Size = UDim2.new(1, 0, 1, -42)
+	playArea.Position = UDim2.fromOffset(0, 42)
+	playArea.BackgroundTransparency = 1
+	playArea.Text = ""
+	playArea.AutoButtonColor = false
+	playArea.ClipsDescendants = true
+	playArea.ZIndex = 2
+	playArea.Parent = panel
+
+	local clouds = {}
+	for i = 1, 4 do
+		local cloud = Instance.new("Frame")
+		cloud.Size = UDim2.fromOffset(72, 22)
+		cloud.Position = UDim2.fromOffset(i * 95 - 50, 28 + (i % 2) * 28)
+		cloud.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		cloud.BackgroundTransparency = 0.35
+		cloud.BorderSizePixel = 0
+		cloud.ZIndex = 2
+		cloud.Parent = playArea
+		Instance.new("UICorner", cloud).CornerRadius = UDim.new(1, 0)
+		table.insert(clouds, { frame = cloud, x = i * 95 - 50, speed = 22 + i * 5 })
+	end
+
+	local buildings = {}
+	for i = 1, 7 do
+		local bh = 55 + ((i * 23) % 55)
+		local b = Instance.new("Frame")
+		b.Size = UDim2.fromOffset(58, bh)
+		b.Position = UDim2.new(0, (i - 1) * 62, 1, -38 - bh)
+		b.BackgroundColor3 = Color3.fromRGB(62, 128, 185)
+		b.BackgroundTransparency = 0.35
+		b.BorderSizePixel = 0
+		b.ZIndex = 2
+		b.Parent = playArea
+		table.insert(buildings, { frame = b, x = (i - 1) * 62, speed = 42 })
+	end
+
+	local ground = Instance.new("Frame")
+	ground.Size = UDim2.new(1, 0, 0, 38)
+	ground.Position = UDim2.new(0, 0, 1, -38)
+	ground.BackgroundColor3 = Color3.fromRGB(165, 118, 62)
+	ground.BorderSizePixel = 0
+	ground.ClipsDescendants = true
+	ground.ZIndex = 6
+	ground.Parent = playArea
+
+	local grassTop = Instance.new("Frame")
+	grassTop.Size = UDim2.new(1, 0, 0, 12)
+	grassTop.Position = UDim2.fromOffset(0, 0)
+	grassTop.BackgroundColor3 = Color3.fromRGB(82, 198, 68)
+	grassTop.BorderSizePixel = 0
+	grassTop.ZIndex = 7
+	grassTop.Parent = ground
+
+	local stripes = {}
+	for i = 1, 10 do
+		local stripe = Instance.new("Frame")
+		stripe.Size = UDim2.fromOffset(18, 12)
+		stripe.Position = UDim2.fromOffset((i - 1) * 42, 0)
+		stripe.BackgroundColor3 = Color3.fromRGB(115, 224, 92)
+		stripe.BorderSizePixel = 0
+		stripe.ZIndex = 8
+		stripe.Parent = grassTop
+		table.insert(stripes, { frame = stripe, x = (i - 1) * 42 })
+	end
+
+	local bird = Instance.new("Frame")
+	bird.Name = "Bird"
+	bird.Size = UDim2.fromOffset(32, 28)
+	bird.Position = UDim2.fromOffset(78, 150)
+	bird.BackgroundColor3 = Color3.fromRGB(255, 215, 45)
+	bird.BorderSizePixel = 0
+	bird.ZIndex = 7
+	bird.Parent = playArea
+	Instance.new("UICorner", bird).CornerRadius = UDim.new(1, 0)
+
+	local birdStroke = Instance.new("UIStroke")
+	birdStroke.Color = Color3.fromRGB(45, 35, 15)
+	birdStroke.Thickness = 2
+	birdStroke.Parent = bird
+
+	local eye = Instance.new("Frame")
+	eye.Size = UDim2.fromOffset(8, 8)
+	eye.Position = UDim2.new(1, -12, 0, 5)
+	eye.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	eye.BorderSizePixel = 0
+	eye.ZIndex = 8
+	eye.Parent = bird
+	Instance.new("UICorner", eye).CornerRadius = UDim.new(1, 0)
+
+	local pupil = Instance.new("Frame")
+	pupil.Size = UDim2.fromOffset(4, 4)
+	pupil.Position = UDim2.fromOffset(3, 2)
+	pupil.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	pupil.BorderSizePixel = 0
+	pupil.ZIndex = 9
+	pupil.Parent = eye
+	Instance.new("UICorner", pupil).CornerRadius = UDim.new(1, 0)
+
+	local beak = Instance.new("Frame")
+	beak.Size = UDim2.fromOffset(11, 8)
+	beak.Position = UDim2.new(1, -2, 0.5, -2)
+	beak.BackgroundColor3 = Color3.fromRGB(255, 125, 25)
+	beak.BorderSizePixel = 0
+	beak.ZIndex = 8
+	beak.Parent = bird
+	Instance.new("UICorner", beak).CornerRadius = UDim.new(0, 3)
+
+	local wing = Instance.new("Frame")
+	wing.Size = UDim2.fromOffset(12, 8)
+	wing.Position = UDim2.fromOffset(5, 11)
+	wing.BackgroundColor3 = Color3.fromRGB(255, 245, 175)
+	wing.BorderSizePixel = 0
+	wing.ZIndex = 8
+	wing.Parent = bird
+	Instance.new("UICorner", wing).CornerRadius = UDim.new(1, 0)
+
+	local flashOverlay = Instance.new("Frame")
+	flashOverlay.Size = UDim2.fromScale(1, 1)
+	flashOverlay.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	flashOverlay.BackgroundTransparency = 1
+	flashOverlay.BorderSizePixel = 0
+	flashOverlay.ZIndex = 9
+	flashOverlay.Parent = playArea
+
+	local retryBox = Instance.new("Frame")
+	retryBox.Size = UDim2.new(0.82, 0, 0, 126)
+	retryBox.Position = UDim2.new(0.09, 0, 0.32, 0)
+	retryBox.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
+	retryBox.BackgroundTransparency = 0.06
+	retryBox.BorderSizePixel = 0
+	retryBox.ZIndex = 12
+	retryBox.Visible = false
+	retryBox.Parent = playArea
+	Instance.new("UICorner", retryBox).CornerRadius = UDim.new(0, 12)
+
+	local retryStroke = Instance.new("UIStroke")
+	retryStroke.Color = Color3.fromRGB(255, 215, 70)
+	retryStroke.Thickness = 1.5
+	retryStroke.Parent = retryBox
+
+	local retryLabel = Instance.new("TextLabel")
+	retryLabel.Size = UDim2.new(1, -16, 0, 54)
+	retryLabel.Position = UDim2.fromOffset(8, 10)
+	retryLabel.BackgroundTransparency = 1
+	retryLabel.Text = "CRASHED!"
+	retryLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	retryLabel.TextWrapped = true
+	retryLabel.Font = Enum.Font.GothamBlack
+	retryLabel.TextSize = 17
+	retryLabel.ZIndex = 13
+	retryLabel.Parent = retryBox
+
+	local retryBtn = Instance.new("TextButton")
+	retryBtn.Size = UDim2.fromOffset(136, 36)
+	retryBtn.Position = UDim2.new(0.5, -68, 0, 74)
+	retryBtn.BackgroundColor3 = Color3.fromRGB(62, 196, 92)
+	retryBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	retryBtn.Text = "PLAY AGAIN"
+	retryBtn.Font = Enum.Font.GothamBold
+	retryBtn.TextSize = 14
+	retryBtn.ZIndex = 13
+	retryBtn.Parent = retryBox
+	Instance.new("UICorner", retryBtn).CornerRadius = UDim.new(0, 8)
+
+	local pipes = {}
+	local popups = {}
+	local birdY = 150
+	local birdVel = 0
+	local score = 0
+	local alive = false
+	local spawnTimer = 0
+	local wingTimer = 0
+
+	local GRAVITY = 1020
+	local JUMP_VEL = -345
+	local PIPE_SPEED = 160
+	local PIPE_WIDTH = 48
+	local PIPE_GAP = 114
+	local SPAWN_INTERVAL = 1.38
+
+	local function updateScoreHud()
+		scoreBadge.Text = tostring(score) .. "  |  BEST " .. tostring(flappyBestScore)
+	end
+
+	local function spawnPopup(xPos, yPos, txt, col)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.fromOffset(60, 24)
+		lbl.Position = UDim2.fromOffset(xPos, yPos)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = txt
+		lbl.TextColor3 = col or Color3.fromRGB(255, 245, 110)
+		lbl.Font = Enum.Font.GothamBlack
+		lbl.TextSize = 16
+		lbl.ZIndex = 9
+		lbl.Parent = playArea
+		table.insert(popups, { label = lbl, y = yPos, life = 0.65 })
+	end
+
+	local function clearPipesAndPopups()
+		for _, p in ipairs(pipes) do
+			if p.top then p.top:Destroy() end
+			if p.bottom then p.bottom:Destroy() end
+		end
+		table.clear(pipes)
+
+		for _, pop in ipairs(popups) do
+			if pop.label then pop.label:Destroy() end
+		end
+		table.clear(popups)
+	end
+
+	local function gameOver()
+		if not alive then return end
+		alive = false
+		sfxHit()
+		if score > flappyBestScore then
+			flappyBestScore = score
+		end
+		updateScoreHud()
+		flashOverlay.BackgroundTransparency = 0.25
+		TweenService:Create(flashOverlay, TweenInfo.new(0.22), { BackgroundTransparency = 1 }):Play()
+		retryLabel.Text = "SCORE: " .. tostring(score) .. "  (BEST: " .. tostring(flappyBestScore) .. ")"
+		retryBox.Visible = true
+	end
+
+	local function flap()
+		if alive then
+			birdVel = JUMP_VEL
+			wingTimer = 0.18
+			wing.Position = UDim2.fromOffset(5, 6)
+			sfxFlap()
+		end
+	end
+
+	local function spawnPipe()
+		local h = playArea.AbsoluteSize.Y - ground.AbsoluteSize.Y
+		local w = playArea.AbsoluteSize.X
+		if h < 160 or w < 120 then
+			h = 360
+			w = 370
+		end
+
+		local minC = 72 + PIPE_GAP * 0.5
+		local maxC = math.max(minC + 20, h - 72 - PIPE_GAP * 0.5)
+		local center = math.random(math.floor(minC), math.floor(maxC))
+
+		local topH = math.max(12, center - PIPE_GAP * 0.5)
+		local botY = center + PIPE_GAP * 0.5
+		local botH = math.max(12, h - botY)
+
+		local topP = Instance.new("Frame")
+		topP.Size = UDim2.fromOffset(PIPE_WIDTH, topH)
+		topP.Position = UDim2.fromOffset(w + 12, 0)
+		topP.BackgroundColor3 = Color3.fromRGB(64, 192, 74)
+		topP.BorderSizePixel = 0
+		topP.ZIndex = 4
+		topP.Parent = playArea
+
+		local topCap = Instance.new("Frame")
+		topCap.Size = UDim2.new(1, 8, 0, 14)
+		topCap.Position = UDim2.new(0, -4, 1, -14)
+		topCap.BackgroundColor3 = Color3.fromRGB(48, 162, 58)
+		topCap.BorderSizePixel = 0
+		topCap.ZIndex = 5
+		topCap.Parent = topP
+		Instance.new("UICorner", topCap).CornerRadius = UDim.new(0, 4)
+
+		local botP = Instance.new("Frame")
+		botP.Size = UDim2.fromOffset(PIPE_WIDTH, botH)
+		botP.Position = UDim2.fromOffset(w + 12, botY)
+		botP.BackgroundColor3 = Color3.fromRGB(64, 192, 74)
+		botP.BorderSizePixel = 0
+		botP.ZIndex = 4
+		botP.Parent = playArea
+
+		local botCap = Instance.new("Frame")
+		botCap.Size = UDim2.new(1, 8, 0, 14)
+		botCap.Position = UDim2.new(0, -4, 0, 0)
+		botCap.BackgroundColor3 = Color3.fromRGB(48, 162, 58)
+		botCap.BorderSizePixel = 0
+		botCap.ZIndex = 5
+		botCap.Parent = botP
+		Instance.new("UICorner", botCap).CornerRadius = UDim.new(0, 4)
+
+		table.insert(pipes, {
+			x = w + 12,
+			top = topP,
+			bottom = botP,
+			topH = topH,
+			botY = botY,
+			passed = false,
+		})
+	end
+
+	local function startRound()
+		if flappyLoopConn then
+			flappyLoopConn:Disconnect()
+			flappyLoopConn = nil
+		end
+		clearPipesAndPopups()
+		score = 0
+		updateScoreHud()
+		birdY = 150
+		birdVel = JUMP_VEL
+		spawnTimer = 0.8
+		wingTimer = 0.18
+		alive = true
+		retryBox.Visible = false
+		bird.Position = UDim2.fromOffset(78, birdY)
+		bird.Rotation = -18
+		sfxFlap()
+
+		flappyLoopConn = RunService.RenderStepped:Connect(function(dt)
+			dt = math.min(dt, 0.05)
+			local panelW = playArea.AbsoluteSize.X
+			if panelW <= 0 then panelW = 370 end
+
+			for _, c in ipairs(clouds) do
+				c.x -= c.speed * dt
+				if c.x < -85 then c.x = panelW + 15 end
+				c.frame.Position = UDim2.fromOffset(c.x, c.frame.Position.Y.Offset)
+			end
+
+			for _, b in ipairs(buildings) do
+				b.x -= b.speed * dt
+				if b.x < -66 then b.x += #buildings * 62 end
+				b.frame.Position = UDim2.new(0, b.x, 1, -38 - b.frame.Size.Y.Offset)
+			end
+
+			for _, s in ipairs(stripes) do
+				s.x -= PIPE_SPEED * dt
+				if s.x < -24 then s.x += #stripes * 42 end
+				s.frame.Position = UDim2.fromOffset(s.x, 0)
+			end
+
+			for idx = #popups, 1, -1 do
+				local pop = popups[idx]
+				pop.life -= dt
+				pop.y -= 42 * dt
+				pop.label.Position = UDim2.fromOffset(pop.label.Position.X.Offset, pop.y)
+				pop.label.TextTransparency = math.clamp(1 - (pop.life / 0.65), 0, 1)
+				if pop.life <= 0 then
+					pop.label:Destroy()
+					table.remove(popups, idx)
+				end
+			end
+
+			if not alive then return end
+
+			if wingTimer > 0 then
+				wingTimer -= dt
+				if wingTimer <= 0 then wing.Position = UDim2.fromOffset(5, 11) end
+			end
+
+			local playH = playArea.AbsoluteSize.Y - ground.AbsoluteSize.Y
+			if playH <= 0 then playH = 360 end
+
+			birdVel += GRAVITY * dt
+			birdY += birdVel * dt
+
+			if birdY < 0 then
+				birdY = 0
+				birdVel = 0
+			end
+
+			bird.Rotation = math.clamp((birdVel / 420) * 28, -24, 55)
+
+			local bSize = bird.AbsoluteSize.Y
+			if birdY + bSize >= playH then
+				birdY = playH - bSize
+				bird.Position = UDim2.fromOffset(78, birdY)
+				gameOver()
+				return
+			end
+
+			bird.Position = UDim2.fromOffset(78, birdY)
+
+			spawnTimer += dt
+			if spawnTimer >= SPAWN_INTERVAL then
+				spawnTimer = 0
+				spawnPipe()
+			end
+
+			local bx1, by1 = 81, birdY + 3
+			local bx2, by2 = 78 + bird.AbsoluteSize.X - 3, birdY + bSize - 3
+
+			for i = #pipes, 1, -1 do
+				local p = pipes[i]
+				p.x -= PIPE_SPEED * dt
+				p.top.Position = UDim2.fromOffset(p.x, 0)
+				p.bottom.Position = UDim2.fromOffset(p.x, p.botY)
+
+				if not p.passed and (p.x + PIPE_WIDTH) < 78 then
+					p.passed = true
+					score += 1
+					if score > flappyBestScore then flappyBestScore = score end
+					updateScoreHud()
+					sfxScore()
+					spawnPopup(84, birdY - 22, "+1", Color3.fromRGB(255, 240, 95))
+				end
+
+				local overlapsX = (bx2 > p.x) and (bx1 < (p.x + PIPE_WIDTH))
+				if overlapsX and ((by1 < p.topH) or (by2 > p.botY)) then
+					gameOver()
+					return
+				end
+
+				if p.x < -PIPE_WIDTH - 24 then
+					p.top:Destroy()
+					p.bottom:Destroy()
+					table.remove(pipes, i)
+				end
+			end
+		end)
+	end
+
+	playArea.MouseButton1Down:Connect(flap)
+	retryBtn.MouseButton1Click:Connect(startRound)
+
+	flappySpaceConn = UserInputService.InputBegan:Connect(function(input)
+		if input.KeyCode == Enum.KeyCode.Space and alive then
+			flap()
+		end
+	end)
+
+	permCloseBtn.MouseButton1Click:Connect(function()
+		stopFlappy()
+		if flappyGui then
+			flappyGui:Destroy()
+			flappyGui = nil
+		end
+	end)
+
+	createStartGamePrompt(playArea, 14, startRound)
+end
+
+-- =========================================================
+-- GAME 2: SUPER MARIO 1-1 (A/D Move, Space Jump, S Crouch)
+-- =========================================================
+local marioGui = nil
+local marioLoopConn = nil
+local marioInputBeganConn = nil
+local marioInputEndedConn = nil
+local marioBestScore = 0
+
+local function stopMario()
+	if marioLoopConn then
+		marioLoopConn:Disconnect()
+		marioLoopConn = nil
+	end
+	if marioInputBeganConn then
+		marioInputBeganConn:Disconnect()
+		marioInputBeganConn = nil
+	end
+	if marioInputEndedConn then
+		marioInputEndedConn:Disconnect()
+		marioInputEndedConn = nil
+	end
+	setAvatarLocked(false)
+end
+
+local function openSuperMarioScreen()
+	if marioGui then return end
+	stopMario()
+	setAvatarLocked(true)
+
+	local screen = Instance.new("ScreenGui")
+	screen.Name = "SuperMarioSeparateGui"
+	screen.ResetOnSpawn = false
+	screen.IgnoreGuiInset = true
+	screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screen.Parent = playerGui
+	marioGui = screen
+
+	local panel = Instance.new("Frame")
+	panel.Size = UDim2.fromOffset(480, 450)
+	panel.AnchorPoint = Vector2.new(0.5, 0.5)
+	panel.Position = UDim2.fromScale(0.5, 0.5)
+	panel.BackgroundColor3 = Color3.fromRGB(92, 148, 252)
+	panel.BorderSizePixel = 0
+	panel.ClipsDescendants = true
+	panel.Parent = screen
+	Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 14)
+
+	local panelStroke = Instance.new("UIStroke")
+	panelStroke.Color = Color3.fromRGB(255, 255, 255)
+	panelStroke.Transparency = 0.65
+	panelStroke.Thickness = 2
+	panelStroke.Parent = panel
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 42)
+	header.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+	header.BorderSizePixel = 0
+	header.ZIndex = 14
+	header.Parent = panel
+
+	local headerTitle = Instance.new("TextLabel")
+	headerTitle.Size = UDim2.fromOffset(170, 42)
+	headerTitle.Position = UDim2.fromOffset(12, 0)
+	headerTitle.BackgroundTransparency = 1
+	headerTitle.Text = "SUPER MARIO 1-1"
+	headerTitle.TextColor3 = Color3.fromRGB(255, 85, 85)
+	headerTitle.TextXAlignment = Enum.TextXAlignment.Left
+	headerTitle.Font = Enum.Font.GothamBlack
+	headerTitle.TextSize = 14
+	headerTitle.ZIndex = 15
+	headerTitle.Parent = header
+
+	local scoreBadge = Instance.new("TextLabel")
+	scoreBadge.Size = UDim2.fromOffset(200, 42)
+	scoreBadge.Position = UDim2.new(1, -242, 0, 0)
+	scoreBadge.BackgroundTransparency = 1
+	scoreBadge.Text = "0  |  BEST 0"
+	scoreBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+	scoreBadge.TextXAlignment = Enum.TextXAlignment.Right
+	scoreBadge.Font = Enum.Font.GothamBold
+	scoreBadge.TextSize = 13
+	scoreBadge.ZIndex = 15
+	scoreBadge.Parent = header
+
+	local permCloseBtn = Instance.new("TextButton")
+	permCloseBtn.Size = UDim2.fromOffset(28, 28)
+	permCloseBtn.Position = UDim2.new(1, -34, 0.5, -14)
+	permCloseBtn.BackgroundColor3 = Color3.fromRGB(220, 58, 58)
+	permCloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	permCloseBtn.Text = "X"
+	permCloseBtn.Font = Enum.Font.GothamBold
+	permCloseBtn.TextSize = 14
+	permCloseBtn.ZIndex = 15
+	permCloseBtn.Parent = header
+	Instance.new("UICorner", permCloseBtn).CornerRadius = UDim.new(0, 6)
+
+	local playArea = Instance.new("Frame")
+	playArea.Size = UDim2.new(1, 0, 1, -42)
+	playArea.Position = UDim2.fromOffset(0, 42)
+	playArea.BackgroundColor3 = Color3.fromRGB(92, 148, 252)
+	playArea.BorderSizePixel = 0
+	playArea.ClipsDescendants = true
+	playArea.ZIndex = 2
+	playArea.Parent = panel
+
+	local controlsBar = Instance.new("Frame")
+	controlsBar.Size = UDim2.new(1, -16, 0, 24)
+	controlsBar.Position = UDim2.fromOffset(8, 8)
+	controlsBar.BackgroundColor3 = Color3.fromRGB(20, 26, 44)
+	controlsBar.BackgroundTransparency = 0.22
+	controlsBar.BorderSizePixel = 0
+	controlsBar.ZIndex = 16
+	controlsBar.Parent = playArea
+	Instance.new("UICorner", controlsBar).CornerRadius = UDim.new(0, 6)
+
+	local controlsHint = Instance.new("TextLabel")
+	controlsHint.Size = UDim2.fromScale(1, 1)
+	controlsHint.BackgroundTransparency = 1
+	controlsHint.Text = "A / D: Move   |   SPACE: Jump   |   S: Crouch"
+	controlsHint.TextColor3 = Color3.fromRGB(255, 255, 255)
+	controlsHint.Font = Enum.Font.GothamBold
+	controlsHint.TextSize = 11
+	controlsHint.ZIndex = 17
+	controlsHint.Parent = controlsBar
+
+	local worldLayer = Instance.new("Frame")
+	worldLayer.Size = UDim2.new(1, 0, 1, 0)
+	worldLayer.Position = UDim2.fromOffset(0, 0)
+	worldLayer.BackgroundTransparency = 1
+	worldLayer.ZIndex = 2
+	worldLayer.Parent = playArea
+
+	local groundH = 48
+	local VIEW_H = 408
+	local FLOOR_Y = VIEW_H - groundH
+	local WORLD_W = 2400
+
+	local groundStrip = Instance.new("Frame")
+	groundStrip.Size = UDim2.fromOffset(WORLD_W, groundH)
+	groundStrip.Position = UDim2.fromOffset(0, FLOOR_Y)
+	groundStrip.BackgroundColor3 = Color3.fromRGB(184, 76, 20)
+	groundStrip.BorderSizePixel = 0
+	groundStrip.ZIndex = 6
+	groundStrip.Parent = worldLayer
+
+	local groundTopHighlight = Instance.new("Frame")
+	groundTopHighlight.Size = UDim2.fromOffset(WORLD_W, 8)
+	groundTopHighlight.Position = UDim2.fromOffset(0, 0)
+	groundTopHighlight.BackgroundColor3 = Color3.fromRGB(232, 136, 44)
+	groundTopHighlight.BorderSizePixel = 0
+	groundTopHighlight.ZIndex = 7
+	groundTopHighlight.Parent = groundStrip
+
+	for gx = 0, WORLD_W - 24, 24 do
+		local brickTile = Instance.new("Frame")
+		brickTile.Size = UDim2.fromOffset(22, 14)
+		brickTile.Position = UDim2.fromOffset(gx + 1, 10)
+		brickTile.BackgroundColor3 = Color3.fromRGB(205, 92, 28)
+		brickTile.BorderSizePixel = 0
+		brickTile.ZIndex = 7
+		brickTile.Parent = groundStrip
+		Instance.new("UICorner", brickTile).CornerRadius = UDim.new(0, 2)
+	end
+
+	local function makeCloud(wx, wy, w)
+		local c = Instance.new("Frame")
+		c.Size = UDim2.fromOffset(w, 22)
+		c.Position = UDim2.fromOffset(wx, wy)
+		c.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		c.BorderSizePixel = 0
+		c.ZIndex = 2
+		c.Parent = worldLayer
+		Instance.new("UICorner", c).CornerRadius = UDim.new(1, 0)
+
+		local puff = Instance.new("Frame")
+		puff.Size = UDim2.fromOffset(w * 0.52, 18)
+		puff.Position = UDim2.fromOffset(w * 0.24, -8)
+		puff.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		puff.BorderSizePixel = 0
+		puff.ZIndex = 2
+		puff.Parent = c
+		Instance.new("UICorner", puff).CornerRadius = UDim.new(1, 0)
+	end
+
+	local function makeHill(wx, w, h)
+		local hill = Instance.new("Frame")
+		hill.Size = UDim2.fromOffset(w, h)
+		hill.Position = UDim2.fromOffset(wx, FLOOR_Y - h)
+		hill.BackgroundColor3 = Color3.fromRGB(42, 168, 48)
+		hill.BorderSizePixel = 0
+		hill.ZIndex = 2
+		hill.Parent = worldLayer
+		Instance.new("UICorner", hill).CornerRadius = UDim.new(1, 0)
+
+		local inner = Instance.new("Frame")
+		inner.Size = UDim2.fromOffset(w * 0.72, h * 0.72)
+		inner.Position = UDim2.fromOffset(w * 0.14, h * 0.28)
+		inner.BackgroundColor3 = Color3.fromRGB(68, 198, 66)
+		inner.BorderSizePixel = 0
+		inner.ZIndex = 3
+		inner.Parent = hill
+		Instance.new("UICorner", inner).CornerRadius = UDim.new(1, 0)
+	end
+
+	local function makeBush(wx, w)
+		local bush = Instance.new("Frame")
+		bush.Size = UDim2.fromOffset(w, 20)
+		bush.Position = UDim2.fromOffset(wx, FLOOR_Y - 20)
+		bush.BackgroundColor3 = Color3.fromRGB(82, 212, 62)
+		bush.BorderSizePixel = 0
+		bush.ZIndex = 4
+		bush.Parent = worldLayer
+		Instance.new("UICorner", bush).CornerRadius = UDim.new(1, 0)
+	end
+
+	for _, cx in ipairs({ 90, 390, 720, 1080, 1460, 1840, 2160 }) do
+		makeCloud(cx, 52 + (cx % 3) * 18, 76)
+	end
+	for _, hx in ipairs({ 40, 560, 1120, 1680 }) do
+		makeHill(hx, 130, 54)
+	end
+	for _, bx in ipairs({ 210, 470, 860, 1320, 1940 }) do
+		makeBush(bx, 64)
+	end
+
+	local solidBoxes = {}
+	local interactiveBlocks = {}
+	local coins = {}
+	local enemies = {}
+	local vfxParticles = {}
+
+	local function addSolid(wx, wy, w, h, col, strokeCol, isPipeTop)
+		local f = Instance.new("Frame")
+		f.Size = UDim2.fromOffset(w, h)
+		f.Position = UDim2.fromOffset(wx, wy)
+		f.BackgroundColor3 = col
+		f.BorderSizePixel = 0
+		f.ZIndex = 6
+		f.Parent = worldLayer
+		Instance.new("UICorner", f).CornerRadius = UDim.new(0, isPipeTop and 4 or 3)
+
+		local st = Instance.new("UIStroke")
+		st.Color = strokeCol or Color3.fromRGB(35, 20, 10)
+		st.Thickness = 1.5
+		st.Parent = f
+
+		table.insert(solidBoxes, { x = wx, y = wy, w = w, h = h })
+		return f
+	end
+
+	local function addPipe(wx, h)
+		addSolid(wx + 4, FLOOR_Y - h + 14, 34, math.max(10, h - 14), Color3.fromRGB(38, 178, 58), Color3.fromRGB(16, 75, 24), false)
+		addSolid(wx, FLOOR_Y - h, 42, 16, Color3.fromRGB(58, 208, 76), Color3.fromRGB(16, 75, 24), true)
+	end
+
+	local function addInteractiveBlock(wx, wy, isQuestion)
+		local sz = 28
+		local bFrame = Instance.new("Frame")
+		bFrame.Size = UDim2.fromOffset(sz, sz)
+		bFrame.Position = UDim2.fromOffset(wx, wy)
+		bFrame.BackgroundColor3 = isQuestion and Color3.fromRGB(245, 168, 32) or Color3.fromRGB(198, 84, 24)
+		bFrame.BorderSizePixel = 0
+		bFrame.ZIndex = 7
+		bFrame.Parent = worldLayer
+		Instance.new("UICorner", bFrame).CornerRadius = UDim.new(0, 4)
+
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.fromRGB(38, 20, 10)
+		st.Thickness = 1.5
+		st.Parent = bFrame
+
+		local qLbl = nil
+		if isQuestion then
+			qLbl = Instance.new("TextLabel")
+			qLbl.Size = UDim2.fromScale(1, 1)
+			qLbl.BackgroundTransparency = 1
+			qLbl.Text = "?"
+			qLbl.TextColor3 = Color3.fromRGB(255, 250, 210)
+			qLbl.Font = Enum.Font.GothamBlack
+			qLbl.TextSize = 15
+			qLbl.ZIndex = 8
+			qLbl.Parent = bFrame
+		end
+
+		table.insert(interactiveBlocks, {
+			frame = bFrame,
+			qLbl = qLbl,
+			x = wx,
+			y = wy,
+			w = sz,
+			h = sz,
+			isQuestion = isQuestion,
+			used = false,
+			bumpOffset = 0,
+			bumpVel = 0,
+		})
+	end
+
+	local function addCoin(wx, wy)
+		local cFrame = Instance.new("Frame")
+		cFrame.Size = UDim2.fromOffset(14, 18)
+		cFrame.Position = UDim2.fromOffset(wx, wy)
+		cFrame.BackgroundColor3 = Color3.fromRGB(255, 220, 45)
+		cFrame.BorderSizePixel = 0
+		cFrame.ZIndex = 6
+		cFrame.Parent = worldLayer
+		Instance.new("UICorner", cFrame).CornerRadius = UDim.new(1, 0)
+
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.fromRGB(145, 95, 10)
+		st.Thickness = 1.5
+		st.Parent = cFrame
+
+		table.insert(coins, {
+			frame = cFrame,
+			x = wx,
+			y = wy,
+			w = 14,
+			h = 18,
+			collected = false,
+		})
+	end
+
+	local function addGoomba(wx, minX, maxX)
+		local gFrame = Instance.new("Frame")
+		gFrame.Size = UDim2.fromOffset(24, 24)
+		gFrame.Position = UDim2.fromOffset(wx, FLOOR_Y - 24)
+		gFrame.BackgroundColor3 = Color3.fromRGB(165, 82, 34)
+		gFrame.BorderSizePixel = 0
+		gFrame.ZIndex = 7
+		gFrame.Parent = worldLayer
+		Instance.new("UICorner", gFrame).CornerRadius = UDim.new(0, 8)
+
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.fromRGB(35, 18, 8)
+		st.Thickness = 1.5
+		st.Parent = gFrame
+
+		table.insert(enemies, {
+			frame = gFrame,
+			x = wx,
+			y = FLOOR_Y - 24,
+			w = 24,
+			h = 24,
+			minX = minX,
+			maxX = maxX,
+			dir = -1,
+			speed = 55,
+			alive = true,
+		})
+	end
+
+	addInteractiveBlock(260, FLOOR_Y - 96, true)
+	addInteractiveBlock(344, FLOOR_Y - 96, true)
+	addInteractiveBlock(372, FLOOR_Y - 96, false)
+	addInteractiveBlock(400, FLOOR_Y - 96, true)
+	addInteractiveBlock(372, FLOOR_Y - 196, true)
+
+	addCoin(310, FLOOR_Y - 68)
+	addCoin(440, FLOOR_Y - 68)
+	addCoin(690, FLOOR_Y - 115)
+	addCoin(720, FLOOR_Y - 115)
+
+	addPipe(540, 44)
+	addPipe(760, 62)
+	addPipe(980, 78)
+
+	addInteractiveBlock(1140, FLOOR_Y - 96, false)
+	addInteractiveBlock(1168, FLOOR_Y - 96, true)
+	addInteractiveBlock(1196, FLOOR_Y - 96, false)
+
+	for step = 1, 5 do
+		for row = 0, step - 1 do
+			addSolid(1560 + (step - 1) * 28, FLOOR_Y - (row + 1) * 24, 28, 24, Color3.fromRGB(198, 92, 32), Color3.fromRGB(38, 20, 10), false)
+		end
+	end
+
+	local poleX = 1860
+	local pole = Instance.new("Frame")
+	pole.Size = UDim2.fromOffset(6, 175)
+	pole.Position = UDim2.fromOffset(poleX, FLOOR_Y - 175)
+	pole.BackgroundColor3 = Color3.fromRGB(235, 240, 245)
+	pole.BorderSizePixel = 0
+	pole.ZIndex = 6
+	pole.Parent = worldLayer
+
+	local flag = Instance.new("Frame")
+	flag.Size = UDim2.fromOffset(22, 16)
+	flag.Position = UDim2.fromOffset(poleX + 6, FLOOR_Y - 170)
+	flag.BackgroundColor3 = Color3.fromRGB(58, 208, 76)
+	flag.BorderSizePixel = 0
+	flag.ZIndex = 7
+	flag.Parent = worldLayer
+	Instance.new("UICorner", flag).CornerRadius = UDim.new(0, 3)
+
+	addGoomba(455, 425, 530)
+	addGoomba(880, 810, 970)
+	addGoomba(1320, 1220, 1520)
+
+	local STAND_W, STAND_H = 26, 36
+	local CROUCH_W, CROUCH_H = 30, 20
+
+	local hero = Instance.new("Frame")
+	hero.Name = "MarioHero"
+	hero.Size = UDim2.fromOffset(STAND_W, STAND_H)
+	hero.BackgroundColor3 = Color3.fromRGB(225, 42, 42)
+	hero.BorderSizePixel = 0
+	hero.ZIndex = 9
+	hero.Parent = worldLayer
+	Instance.new("UICorner", hero).CornerRadius = UDim.new(0, 6)
+
+	local heroStroke = Instance.new("UIStroke")
+	heroStroke.Color = Color3.fromRGB(35, 16, 10)
+	heroStroke.Thickness = 1.5
+	heroStroke.Parent = hero
+
+	local hat = Instance.new("Frame")
+	hat.Size = UDim2.new(1, 6, 0, 9)
+	hat.Position = UDim2.fromOffset(-2, 0)
+	hat.BackgroundColor3 = Color3.fromRGB(245, 48, 48)
+	hat.BorderSizePixel = 0
+	hat.ZIndex = 10
+	hat.Parent = hero
+	Instance.new("UICorner", hat).CornerRadius = UDim.new(0, 4)
+
+	local face = Instance.new("Frame")
+	face.Size = UDim2.new(1, -6, 0, 9)
+	face.Position = UDim2.fromOffset(4, 8)
+	face.BackgroundColor3 = Color3.fromRGB(255, 204, 153)
+	face.BorderSizePixel = 0
+	face.ZIndex = 10
+	face.Parent = hero
+	Instance.new("UICorner", face).CornerRadius = UDim.new(0, 3)
+
+	local shirt = Instance.new("Frame")
+	shirt.Size = UDim2.new(1, -4, 0, 10)
+	shirt.Position = UDim2.fromOffset(2, 17)
+	shirt.BackgroundColor3 = Color3.fromRGB(45, 115, 240)
+	shirt.BorderSizePixel = 0
+	shirt.ZIndex = 10
+	shirt.Parent = hero
+	Instance.new("UICorner", shirt).CornerRadius = UDim.new(0, 3)
+
+	local flashOverlay = Instance.new("Frame")
+	flashOverlay.Size = UDim2.fromScale(1, 1)
+	flashOverlay.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	flashOverlay.BackgroundTransparency = 1
+	flashOverlay.BorderSizePixel = 0
+	flashOverlay.ZIndex = 12
+	flashOverlay.Parent = playArea
+
+	local endBox = Instance.new("Frame")
+	endBox.Size = UDim2.new(0.82, 0, 0, 126)
+	endBox.Position = UDim2.new(0.09, 0, 0.32, 0)
+	endBox.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
+	endBox.BackgroundTransparency = 0.06
+	endBox.BorderSizePixel = 0
+	endBox.ZIndex = 18
+	endBox.Visible = false
+	endBox.Parent = playArea
+	Instance.new("UICorner", endBox).CornerRadius = UDim.new(0, 12)
+
+	local endStroke = Instance.new("UIStroke")
+	endStroke.Color = Color3.fromRGB(255, 215, 70)
+	endStroke.Thickness = 1.5
+	endStroke.Parent = endBox
+
+	local endLabel = Instance.new("TextLabel")
+	endLabel.Size = UDim2.new(1, -16, 0, 54)
+	endLabel.Position = UDim2.fromOffset(8, 10)
+	endLabel.BackgroundTransparency = 1
+	endLabel.Text = "COURSE CLEAR!"
+	endLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	endLabel.TextWrapped = true
+	endLabel.Font = Enum.Font.GothamBlack
+	endLabel.TextSize = 17
+	endLabel.ZIndex = 19
+	endLabel.Parent = endBox
+
+	local retryBtn = Instance.new("TextButton")
+	retryBtn.Size = UDim2.fromOffset(136, 36)
+	retryBtn.Position = UDim2.new(0.5, -68, 0, 74)
+	retryBtn.BackgroundColor3 = Color3.fromRGB(62, 196, 92)
+	retryBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	retryBtn.Text = "PLAY AGAIN"
+	retryBtn.Font = Enum.Font.GothamBold
+	retryBtn.TextSize = 14
+	retryBtn.ZIndex = 19
+	retryBtn.Parent = endBox
+	Instance.new("UICorner", retryBtn).CornerRadius = UDim.new(0, 8)
+
+	local holdingA = false
+	local holdingD = false
+	local holdingS = false
+	local wasCrouching = false
+
+	local heroX = 70
+	local heroY = FLOOR_Y - STAND_H
+	local heroVelY = 0
+	local isGrounded = true
+	local score = 0
+	local playing = false
+	local cameraX = 0
+	local shakeMag = 0
+
+	local MOVE_SPEED = 230
+	local GRAVITY = 1280
+	local JUMP_VEL = -495
+
+	local function updateScoreHud()
+		scoreBadge.Text = tostring(score) .. "  |  BEST " .. tostring(marioBestScore)
+	end
+
+	local function addShake(amount)
+		shakeMag = math.max(shakeMag, amount)
+	end
+
+	local function spawnVfx(wx, wy, col, count, popupText)
+		if popupText then
+			local lbl = Instance.new("TextLabel")
+			lbl.Size = UDim2.fromOffset(64, 22)
+			lbl.Position = UDim2.fromOffset(wx - 12, wy - 12)
+			lbl.BackgroundTransparency = 1
+			lbl.Text = popupText
+			lbl.TextColor3 = col
+			lbl.Font = Enum.Font.GothamBlack
+			lbl.TextSize = 15
+			lbl.ZIndex = 12
+			lbl.Parent = worldLayer
+			table.insert(vfxParticles, {
+				frame = lbl,
+				isText = true,
+				x = wx - 12,
+				y = wy - 12,
+				vx = 0,
+				vy = -55,
+				life = 0.65,
+				maxLife = 0.65,
+				gravity = 0,
+			})
+		end
+
+		for i = 1, (count or 6) do
+			local angle = (math.pi * 2 / math.max(1, count or 6)) * i + math.random() * 0.35
+			local spd = math.random(50, 140)
+			local sz = math.random(5, 8)
+			local p = Instance.new("Frame")
+			p.Size = UDim2.fromOffset(sz, sz)
+			p.Position = UDim2.fromOffset(wx, wy)
+			p.BackgroundColor3 = col
+			p.BorderSizePixel = 0
+			p.ZIndex = 11
+			p.Parent = worldLayer
+			Instance.new("UICorner", p).CornerRadius = UDim.new(0, 2)
+
+			table.insert(vfxParticles, {
+				frame = p,
+				isText = false,
+				x = wx,
+				y = wy,
+				vx = math.cos(angle) * spd,
+				vy = math.sin(angle) * spd - 40,
+				life = 0.45,
+				maxLife = 0.45,
+				gravity = 420,
+			})
+		end
+	end
+
+	local function finishRun(won)
+		if not playing then return end
+		playing = false
+		if score > marioBestScore then
+			marioBestScore = score
+		end
+		updateScoreHud()
+		if won then
+			sfxWin()
+			spawnVfx(heroX, heroY - 12, Color3.fromRGB(255, 235, 70), 14, "GOAL!")
+			endLabel.Text = "COURSE CLEAR!  SCORE: " .. tostring(score)
+		else
+			sfxHit()
+			addShake(9)
+			flashOverlay.BackgroundTransparency = 0.25
+			TweenService:Create(flashOverlay, TweenInfo.new(0.22), { BackgroundTransparency = 1 }):Play()
+			endLabel.Text = "GAME OVER!  SCORE: " .. tostring(score) .. "  (BEST: " .. tostring(marioBestScore) .. ")"
+		end
+		endBox.Visible = true
+	end
+
+	local function resetMarioState()
+		if marioLoopConn then
+			marioLoopConn:Disconnect()
+			marioLoopConn = nil
+		end
+
+		for _, v in ipairs(vfxParticles) do
+			if v.frame then v.frame:Destroy() end
+		end
+		table.clear(vfxParticles)
+
+		for _, b in ipairs(interactiveBlocks) do
+			b.used = false
+			b.bumpOffset = 0
+			b.bumpVel = 0
+			b.frame.BackgroundColor3 = b.isQuestion and Color3.fromRGB(245, 168, 32) or Color3.fromRGB(198, 84, 24)
+			b.frame.Position = UDim2.fromOffset(b.x, b.y)
+			if b.qLbl then b.qLbl.Text = "?" end
+		end
+
+		for _, c in ipairs(coins) do
+			c.collected = false
+			c.frame.Visible = true
+		end
+
+		for _, e in ipairs(enemies) do
+			e.alive = true
+			e.x = e.maxX - 10
+			e.dir = -1
+			e.frame.Size = UDim2.fromOffset(24, 24)
+			e.frame.Position = UDim2.fromOffset(e.x, FLOOR_Y - 24)
+			e.frame.Visible = true
+		end
+
+		holdingA = false
+		holdingD = false
+		holdingS = false
+		score = 0
+		updateScoreHud()
+		heroX = 70
+		heroY = FLOOR_Y - STAND_H
+		heroVelY = 0
+		isGrounded = true
+		cameraX = 0
+		shakeMag = 0
+		playing = true
+		endBox.Visible = false
+
+		hero.Size = UDim2.fromOffset(STAND_W, STAND_H)
+		hero.Position = UDim2.fromOffset(heroX, heroY)
+		worldLayer.Position = UDim2.fromOffset(0, 0)
+		sfxFlap()
+
+		marioLoopConn = RunService.RenderStepped:Connect(function(dt)
+			dt = math.min(dt, 0.05)
+
+			for idx = #vfxParticles, 1, -1 do
+				local v = vfxParticles[idx]
+				v.life -= dt
+				v.vy += v.gravity * dt
+				v.x += v.vx * dt
+				v.y += v.vy * dt
+				v.frame.Position = UDim2.fromOffset(v.x, v.y)
+				local alpha = math.clamp(1 - (v.life / v.maxLife), 0, 1)
+				if v.isText then
+					v.frame.TextTransparency = alpha
+				else
+					v.frame.BackgroundTransparency = alpha
+				end
+				if v.life <= 0 then
+					v.frame:Destroy()
+					table.remove(vfxParticles, idx)
+				end
+			end
+
+			if not playing then return end
+
+			local crouching = holdingS and isGrounded
+			if crouching and not wasCrouching then
+				sfxCrouch()
+				spawnVfx(heroX + STAND_W * 0.5, FLOOR_Y - 2, Color3.fromRGB(255, 235, 195), 4, nil)
+			end
+			wasCrouching = crouching
+
+			local curW = crouching and CROUCH_W or STAND_W
+			local curH = crouching and CROUCH_H or STAND_H
+
+			local moveDir = 0
+			if holdingA then moveDir -= 1 end
+			if holdingD then moveDir += 1 end
+			if crouching then moveDir *= 0.45 end
+
+			local prevX = heroX
+			heroX = math.clamp(heroX + moveDir * MOVE_SPEED * dt, 8, poleX + 20)
+
+			for _, box in ipairs(solidBoxes) do
+				local overlapY = (heroY + curH > box.y + 3) and (heroY < box.y + box.h - 3)
+				if overlapY then
+					if heroX + curW > box.x and prevX + curW <= box.x + 6 then
+						heroX = box.x - curW
+					elseif heroX < box.x + box.w and prevX >= box.x + box.w - 6 then
+						heroX = box.x + box.w
+					end
+				end
+			end
+
+			local prevY = heroY
+			heroVelY += GRAVITY * dt
+			heroY += heroVelY * dt
+			isGrounded = false
+
+			if heroY + curH >= FLOOR_Y then
+				heroY = FLOOR_Y - curH
+				heroVelY = 0
+				isGrounded = true
+			end
+
+			for _, box in ipairs(solidBoxes) do
+				local overlapX = (heroX + curW > box.x + 2) and (heroX < box.x + box.w - 2)
+				if overlapX then
+					if heroVelY >= 0 and (prevY + curH) <= (box.y + 8) and (heroY + curH) >= box.y then
+						heroY = box.y - curH
+						heroVelY = 0
+						isGrounded = true
+					elseif heroVelY < 0 and prevY >= (box.y + box.h - 6) and heroY <= (box.y + box.h + 4) then
+						heroY = box.y + box.h
+						heroVelY = 45
+						sfxBlockBump()
+					end
+				end
+			end
+
+			for _, b in ipairs(interactiveBlocks) do
+				if b.bumpOffset ~= 0 or b.bumpVel ~= 0 then
+					b.bumpVel += 420 * dt
+					b.bumpOffset += b.bumpVel * dt
+					if b.bumpOffset >= 0 then
+						b.bumpOffset = 0
+						b.bumpVel = 0
+					end
+				end
+				b.frame.Position = UDim2.fromOffset(b.x, b.y + b.bumpOffset)
+
+				local overlapX = (heroX + curW > b.x + 2) and (heroX < b.x + b.w - 2)
+				if overlapX then
+					if heroVelY < 0 and prevY >= (b.y + b.h - 6) and heroY <= (b.y + b.h + 4) then
+						heroY = b.y + b.h
+						heroVelY = 45
+						b.bumpVel = -115
+						addShake(3.5)
+
+						if b.isQuestion and not b.used then
+							b.used = true
+							b.frame.BackgroundColor3 = Color3.fromRGB(132, 108, 78)
+							if b.qLbl then b.qLbl.Text = "" end
+							score += 3
+							if score > marioBestScore then marioBestScore = score end
+							updateScoreHud()
+							sfxCoin()
+							spawnVfx(b.x + b.w * 0.5, b.y - 6, Color3.fromRGB(255, 225, 55), 8, "+3")
+						else
+							sfxBlockBump()
+							spawnVfx(b.x + b.w * 0.5, b.y + b.h, Color3.fromRGB(220, 120, 55), 5, nil)
+						end
+					elseif heroVelY >= 0 and (prevY + curH) <= (b.y + 8) and (heroY + curH) >= b.y then
+						heroY = b.y - curH
+						heroVelY = 0
+						isGrounded = true
+					end
+				end
+			end
+
+			for _, c in ipairs(coins) do
+				if not c.collected then
+					local hitCoin = (heroX < c.x + c.w) and (heroX + curW > c.x) and (heroY < c.y + c.h) and (heroY + curH > c.y)
+					if hitCoin then
+						c.collected = true
+						c.frame.Visible = false
+						score += 2
+						if score > marioBestScore then marioBestScore = score end
+						updateScoreHud()
+						sfxCoin()
+						spawnVfx(c.x + c.w * 0.5, c.y, Color3.fromRGB(255, 225, 55), 7, "+2")
+					end
+				end
+			end
+
+			for _, e in ipairs(enemies) do
+				if e.alive then
+					e.x += e.dir * e.speed * dt
+					if e.x <= e.minX then
+						e.x = e.minX
+						e.dir = 1
+					elseif e.x + e.w >= e.maxX then
+						e.x = e.maxX - e.w
+						e.dir = -1
+					end
+					e.frame.Position = UDim2.fromOffset(e.x, e.y)
+
+					local hitX = (heroX + curW - 2 > e.x) and (heroX + 2 < e.x + e.w)
+					local hitY = (heroY + curH > e.y + 2) and (heroY < e.y + e.h)
+					if hitX and hitY then
+						if heroVelY > 0 and (prevY + curH) <= (e.y + 10) then
+							e.alive = false
+							e.frame.Visible = false
+							heroVelY = JUMP_VEL * 0.72
+							score += 2
+							if score > marioBestScore then marioBestScore = score end
+							updateScoreHud()
+							sfxScore()
+							addShake(3)
+							spawnVfx(e.x + e.w * 0.5, e.y, Color3.fromRGB(255, 190, 95), 8, "+2")
+						else
+							spawnVfx(heroX + curW * 0.5, heroY + curH * 0.5, Color3.fromRGB(255, 75, 75), 12, nil)
+							finishRun(false)
+							return
+						end
+					end
+				end
+			end
+
+			if heroX + curW >= poleX then
+				score += 10
+				if score > marioBestScore then marioBestScore = score end
+				updateScoreHud()
+				finishRun(true)
+				return
+			end
+
+			hero.Size = UDim2.fromOffset(curW, curH)
+			hero.Position = UDim2.fromOffset(heroX, heroY)
+
+			local viewW = playArea.AbsoluteSize.X
+			if viewW <= 0 then viewW = 480 end
+			local desiredCamX = math.clamp(heroX - viewW * 0.35, 0, math.max(0, WORLD_W - viewW))
+			cameraX += (desiredCamX - cameraX) * math.clamp(dt * 10, 0, 1)
+
+			local sx, sy = 0, 0
+			if shakeMag > 0.1 then
+				sx = math.random(-100, 100) * 0.01 * shakeMag
+				sy = math.random(-100, 100) * 0.01 * shakeMag
+				shakeMag = math.max(0, shakeMag - dt * 36)
+			end
+			worldLayer.Position = UDim2.fromOffset(-cameraX + sx, sy)
+		end)
+	end
+
+	marioInputBeganConn = UserInputService.InputBegan:Connect(function(input)
+		if input.KeyCode == Enum.KeyCode.A then
+			holdingA = true
+		elseif input.KeyCode == Enum.KeyCode.D then
+			holdingD = true
+		elseif input.KeyCode == Enum.KeyCode.S then
+			holdingS = true
+		elseif input.KeyCode == Enum.KeyCode.Space and playing and isGrounded then
+			heroVelY = JUMP_VEL
+			isGrounded = false
+			sfxJump()
+			spawnVfx(heroX + STAND_W * 0.5, heroY + STAND_H, Color3.fromRGB(255, 255, 255), 6, nil)
+		end
+	end)
+
+	marioInputEndedConn = UserInputService.InputEnded:Connect(function(input)
+		if input.KeyCode == Enum.KeyCode.A then
+			holdingA = false
+		elseif input.KeyCode == Enum.KeyCode.D then
+			holdingD = false
+		elseif input.KeyCode == Enum.KeyCode.S then
+			holdingS = false
+		end
+	end)
+
+	retryBtn.MouseButton1Click:Connect(resetMarioState)
+
+	permCloseBtn.MouseButton1Click:Connect(function()
+		stopMario()
+		if marioGui then
+			marioGui:Destroy()
+			marioGui = nil
+		end
+	end)
+
+	createStartGamePrompt(playArea, 20, resetMarioState)
+end
+
+-- =========================================================
+-- HUB ROWS & CTRL TOGGLE
+-- =========================================================
+local function addGameRow(gameName, onPlay)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 52)
+	row.BackgroundColor3 = Color3.fromRGB(28, 32, 43)
+	row.BorderSizePixel = 0
+	row.Parent = gameList
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, -104, 1, 0)
+	nameLbl.Position = UDim2.fromOffset(12, 0)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Text = gameName
+	nameLbl.TextColor3 = Color3.fromRGB(242, 245, 255)
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 14
+	nameLbl.Parent = row
+
+	local playBtn = Instance.new("TextButton")
+	playBtn.Name = "PlayButton"
+	playBtn.Size = UDim2.fromOffset(76, 32)
+	playBtn.Position = UDim2.new(1, -86, 0.5, -16)
+	playBtn.BackgroundColor3 = Color3.fromRGB(58, 192, 88)
+	playBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	playBtn.Text = "Play"
+	playBtn.Font = Enum.Font.GothamBold
+	playBtn.TextSize = 13
+	playBtn.Parent = row
+	Instance.new("UICorner", playBtn).CornerRadius = UDim.new(0, 6)
+
+	playBtn.MouseButton1Click:Connect(onPlay)
+end
+
+addGameRow("Flappy Bird", openSeparateFlappyScreen)
+addGameRow("Super Mario", openSuperMarioScreen)
+
+UserInputService.InputBegan:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+		toggleHub()
+	end
+end)
+
+-- =========================================================
+-- 3-SECOND FIRST-RUN LOADER
+-- =========================================================
+local function runFirstLoad(onComplete)
+	local loaderGui = Instance.new("ScreenGui")
+	loaderGui.Name = "GameHubFirstLoadGui"
+	loaderGui.ResetOnSpawn = false
+	loaderGui.IgnoreGuiInset = true
+	loaderGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	loaderGui.DisplayOrder = 50
+	loaderGui.Parent = playerGui
+
+	local backdrop = Instance.new("Frame")
+	backdrop.Size = UDim2.fromScale(1, 1)
+	backdrop.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
+	backdrop.BackgroundTransparency = 0.15
+	backdrop.BorderSizePixel = 0
+	backdrop.Parent = loaderGui
+
+	local box = Instance.new("Frame")
+	box.Size = UDim2.fromOffset(300, 124)
+	box.AnchorPoint = Vector2.new(0.5, 0.5)
+	box.Position = UDim2.fromScale(0.5, 0.5)
+	box.BackgroundColor3 = Color3.fromRGB(22, 25, 34)
+	box.BorderSizePixel = 0
+	box.Parent = backdrop
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 12)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(65, 74, 98)
+	stroke.Thickness = 1.5
+	stroke.Parent = box
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 0, 28)
+	title.Position = UDim2.fromOffset(12, 14)
+	title.BackgroundTransparency = 1
+	title.Text = "GAME HUB"
+	title.TextColor3 = Color3.fromRGB(255, 255, 255)
+	title.Font = Enum.Font.GothamBlack
+	title.TextSize = 16
+	title.Parent = box
+
+	local statusLbl = Instance.new("TextLabel")
+	statusLbl.Size = UDim2.new(1, -24, 0, 20)
+	statusLbl.Position = UDim2.fromOffset(12, 42)
+	statusLbl.BackgroundTransparency = 1
+	statusLbl.Text = "Loading... 0%"
+	statusLbl.TextColor3 = Color3.fromRGB(175, 185, 210)
+	statusLbl.Font = Enum.Font.GothamBold
+	statusLbl.TextSize = 12
+	statusLbl.Parent = box
+
+	local barBg = Instance.new("Frame")
+	barBg.Size = UDim2.new(1, -32, 0, 14)
+	barBg.Position = UDim2.fromOffset(16, 76)
+	barBg.BackgroundColor3 = Color3.fromRGB(12, 14, 20)
+	barBg.BorderSizePixel = 0
+	barBg.Parent = box
+	Instance.new("UICorner", barBg).CornerRadius = UDim.new(1, 0)
+
+	local barFill = Instance.new("Frame")
+	barFill.Size = UDim2.new(0, 0, 1, 0)
+	barFill.BackgroundColor3 = Color3.fromRGB(220, 58, 58)
+	barFill.BorderSizePixel = 0
+	barFill.Parent = barBg
+	Instance.new("UICorner", barFill).CornerRadius = UDim.new(1, 0)
+
+	local duration = 3
+	local elapsed = 0
+	local conn
+	conn = RunService.RenderStepped:Connect(function(dt)
+		elapsed += dt
+		local alpha = math.clamp(elapsed / duration, 0, 1)
+		barFill.Size = UDim2.new(alpha, 0, 1, 0)
+		statusLbl.Text = string.format("Loading... %d%%", math.floor(alpha * 100))
+
+		if alpha >= 1 then
+			conn:Disconnect()
+			local fadeTween = TweenService:Create(backdrop, TweenInfo.new(0.25), { BackgroundTransparency = 1 })
+			local boxTween = TweenService:Create(box, TweenInfo.new(0.25), { BackgroundTransparency = 1 })
+			fadeTween:Play()
+			boxTween:Play()
+			fadeTween.Completed:Once(function()
+				loaderGui:Destroy()
+				if onComplete then
+					onComplete()
+				end
+			end)
+		end
+	end)
+end
+
+runFirstLoad(function()
+	mainFrame.Visible = true
+end)
